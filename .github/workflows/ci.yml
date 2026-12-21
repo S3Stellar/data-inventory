@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, unit and e2e tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Unit tests
+        run: npm test -- --coverage
+      - name: E2E tests (PostgreSQL + Kafka via Testcontainers)
+        run: npm run test:e2e
+
+  compose:
+    name: Docker Compose smoke test
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - name: Start the stack
+        run: docker compose up -d --build --wait --wait-timeout 240 postgres kafka pii-scan && docker compose up -d --build inventory
+      - name: Wait for readiness
+        run: for i in $(seq 1 90); do curl -fsS localhost:3000/health/ready && exit 0; sleep 2; done; docker compose logs inventory; exit 1
+      - name: Scan the sample share
+        run: npm ci && npm run build && npm run scan-dir -- ./examples/sample-share --source demo
+      - name: Verify the inventory
+        run: |
+          for i in $(seq 1 60); do
+            n=$(curl -fsS 'localhost:3000/assets?sensitivity=high' | jq .total)
+            [ "$n" -ge 2 ] && break; sleep 1
+          done
+          curl -fsS localhost:3000/assets/stats | tee stats.json
+          jq -e '.bySensitivity.high >= 2 and .byStatus.classified == 5' stats.json
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs

@@ -1,0 +1,81 @@
+# Example Kubernetes deployment. The API and the classifier run as separate
+# Deployments from the same image, so each can scale on its own signal.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-api
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: inventory-api } }
+  template:
+    metadata: { labels: { app: inventory-api } }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/s3stellar/data-inventory:latest
+          ports: [{ containerPort: 3000 }]
+          envFrom: [{ secretRef: { name: inventory-env } }]
+          env:
+            - { name: CONSUMER_ENABLED, value: "false" }   # API + outbox relay only
+            - { name: MIGRATIONS_RUN, value: "false" }     # migrations run as a Job
+          readinessProbe: { httpGet: { path: /health/ready, port: 3000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health/live, port: 3000 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 192Mi }
+            limits: { memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-classifier
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: inventory-classifier } }
+  template:
+    metadata: { labels: { app: inventory-classifier } }
+    spec:
+      terminationGracePeriodSeconds: 45   # let in-flight messages finish and the group rebalance cleanly
+      containers:
+        - name: classifier
+          image: ghcr.io/s3stellar/data-inventory:latest
+          envFrom: [{ secretRef: { name: inventory-env } }]
+          env:
+            - { name: MIGRATIONS_RUN, value: "false" }
+          readinessProbe: { httpGet: { path: /health/ready, port: 3000 }, periodSeconds: 5 }
+          resources:
+            requests: { cpu: 200m, memory: 192Mi }
+            limits: { memory: 384Mi }
+---
+# Scale classifiers on consumer-group lag. Replicas beyond the partition count
+# (6 by default) would sit idle, so maxReplicaCount matches it.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: inventory-classifier
+spec:
+  scaleTargetRef: { name: inventory-classifier }
+  minReplicaCount: 1
+  maxReplicaCount: 6
+  cooldownPeriod: 120
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka:9092
+        consumerGroup: inventory-classifier
+        topic: asset.discovered
+        lagThreshold: "200"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: inventory-migrate
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ghcr.io/s3stellar/data-inventory:latest
+          command: ["node", "node_modules/typeorm/cli.js", "migration:run", "-d", "dist/database/data-source.js"]
+          envFrom: [{ secretRef: { name: inventory-env } }]
