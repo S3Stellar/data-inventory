@@ -44,9 +44,10 @@ jobs:
         run: npm ci && npm run build && npm run scan-dir -- ./examples/sample-share --source demo
       - name: Verify the inventory
         run: |
-          for i in $(seq 1 60); do
-            n=$(curl -fsS 'localhost:3000/assets?sensitivity=high' | jq .total)
-            [ "$n" -ge 2 ] && break; sleep 1
+          # Classification is asynchronous: wait until every submitted file is done.
+          for i in $(seq 1 90); do
+            n=$(curl -fsS localhost:3000/assets/stats | jq '.byStatus.classified // 0')
+            [ "$n" -ge 5 ] && break; sleep 1
           done
           curl -fsS localhost:3000/assets/stats | tee stats.json
           jq -e '.bySensitivity.high >= 2 and .byStatus.classified == 5' stats.json
